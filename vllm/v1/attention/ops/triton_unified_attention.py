@@ -489,8 +489,14 @@ def _get_tile_size(
     sliding_window: int,
     element_size: int,
     is_prefill: bool,
+    device: torch.device,
 ) -> int:
     """Select tile size with Gemma3-specific optimization."""
+    if device.type == "cuda" and torch.cuda.get_device_capability(device)[0] < 7:
+        # Pascal has a 48 KiB shared-memory limit for this kernel. The
+        # default 32-token tile can request 96 KiB on Gemma-family heads.
+        return 16 if element_size >= 2 else 32
+
     if _is_gemma3_attention(head_size, sliding_window):
         # Gemma3: use 32 for decode (default is 16)
         return 32
@@ -575,9 +581,19 @@ def unified_attention(
     num_queries_per_kv = num_query_heads // num_kv_heads
     head_size = q.shape[2]
 
-    BLOCK_M = (
-        16 if num_queries_per_kv <= 16 else triton.next_power_of_2(num_queries_per_kv)
-    )
+    if q.device.type == "cuda" and torch.cuda.get_device_capability(q.device)[0] < 7:
+        # Keep TILE_SIZE at 16 for Triton's dot requirements, but reduce the
+        # query block rows so this kernel fits Pascal's 48 KiB shared-memory
+        # limit on Gemma-family 256-wide heads.
+        BLOCK_M = 8 if num_queries_per_kv <= 8 else triton.next_power_of_2(
+            num_queries_per_kv
+        )
+    else:
+        BLOCK_M = (
+            16
+            if num_queries_per_kv <= 16
+            else triton.next_power_of_2(num_queries_per_kv)
+        )
     BLOCK_Q = BLOCK_M // num_queries_per_kv
 
     # Ideally we would launch with kernel with:
@@ -602,10 +618,18 @@ def unified_attention(
         chunk_lookback = -1
 
     TILE_SIZE_PREFILL = _get_tile_size(
-        head_size, sliding_window_val, q.element_size(), is_prefill=True
+        head_size,
+        sliding_window_val,
+        q.element_size(),
+        is_prefill=True,
+        device=q.device,
     )
     TILE_SIZE_DECODE = _get_tile_size(
-        head_size, sliding_window_val, q.element_size(), is_prefill=False
+        head_size,
+        sliding_window_val,
+        q.element_size(),
+        is_prefill=False,
+        device=q.device,
     )
 
     # Launch the 2D kernel if
@@ -657,6 +681,10 @@ def unified_attention(
     else:
         grid = (total_num_q_blocks, num_kv_heads, num_par_softmax_segments)
         tile_size = TILE_SIZE_DECODE
+    is_pre_volta = (
+        q.device.type == "cuda" and torch.cuda.get_device_capability(q.device)[0] < 7
+    )
+    num_stages = 1 if is_pre_volta else 3
 
     kernel_unified_attention[grid](
         output_ptr=out,
@@ -723,6 +751,7 @@ def unified_attention(
         KV_QUANT_MODE=kv_quant_mode,
         CHUNK_LOOKBACK=chunk_lookback,
         CHUNK_SIZE=chunk_size,
+        num_stages=num_stages,
     )
 
     if use_3d:
